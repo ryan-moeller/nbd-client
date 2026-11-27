@@ -801,7 +801,7 @@ nbd_client_starttls(struct nbd_client *client)
 		syslog(LOG_ERR, "%s: TLS handshake failed", __func__);
 		return (FAILURE);
 	}
-	client->ssl_ctx = NULL;
+	SSL_free(client->ssl); /* for reconnects */
 	client->ssl = ssl;
 	client->send = nbd_client_send_tls;
 	client->recv = nbd_client_recv_tls;
