@@ -696,7 +696,7 @@ nbd_client_recv_option_reply(struct nbd_client *client,
 			goto connection_fail;
 		break;
 	}
-	if (recvlen > datalen)
+	if (reply->length > datalen)
 		return (MOREDATA);
 	return (SUCCESS);
 connection_fail:
