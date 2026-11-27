@@ -100,13 +100,13 @@ nbd_client_free(struct nbd_client *client)
 }
 
 static ssize_t
-nbd_client_send(struct nbd_client *client, const void *buf, size_t len)
+nbd_client_send_sys(struct nbd_client *client, const void *buf, size_t len)
 {
 	return (send(client->sock, buf, len, MSG_NOSIGNAL));
 }
 
 static ssize_t
-nbd_client_recv(struct nbd_client *client, void *buf, size_t len)
+nbd_client_recv_sys(struct nbd_client *client, void *buf, size_t len)
 {
 	return (recv(client->sock, buf, len, MSG_WAITALL));
 }
@@ -164,8 +164,48 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 		host = ai->ai_canonname;
 	client->host = strdup(host);
 	assert(client->host != NULL);
-	client->send = nbd_client_send;
-	client->recv = nbd_client_recv;
+	client->send = nbd_client_send_sys;
+	client->recv = nbd_client_recv_sys;
+	return (SUCCESS);
+}
+
+static int
+nbd_client_send(struct nbd_client *client, const void *buf, size_t len)
+{
+	while (len > 0) {
+		ssize_t n = client->send(client, buf, len);
+		if (n > 0) {
+			buf += n;
+			len -= n;
+		} else if (n == 0) {
+			syslog(LOG_ERR, "%s: connection closed", __func__);
+			return (FAILURE);
+		} else if (errno != EINTR) {
+			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
+			return (FAILURE);
+		}
+	}
+	return (SUCCESS);
+}
+
+static int
+nbd_client_recv(struct nbd_client *client, void *buf, size_t len)
+{
+	while (len > 0) {
+		ssize_t n = client->recv(client, buf, len);
+		if (atomic_load(&client->disconnect))
+			return (FAILURE);
+		if (n > 0) {
+			buf += n;
+			len -= n;
+		} else if (n == 0) {
+			syslog(LOG_ERR, "%s: connection closed", __func__);
+			return (FAILURE);
+		} else if (errno != EINTR) {
+			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
+			return (FAILURE);
+		}
+	}
 	return (SUCCESS);
 }
 
@@ -410,20 +450,9 @@ static int
 nbd_client_oldstyle_handshake(struct nbd_client *client)
 {
 	struct nbd_oldstyle_negotiation handshake;
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, &handshake, sizeof(handshake));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != sizeof(handshake)) {
-			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-			return (FAILURE);
-		}
-		break;
-	}
+	if (nbd_client_recv(client, &handshake, sizeof(handshake)) == FAILURE)
+		return (FAILURE);
 	nbd_oldstyle_negotiation_ntoh(&handshake);
 	if (!nbd_oldstyle_negotiation_is_valid(&handshake)) {
 		syslog(LOG_ERR, "%s: invalid handshake", __func__);
@@ -492,18 +521,9 @@ nbd_client_newstyle_handshake(struct nbd_client *client)
 	struct nbd_newstyle_negotiation handshake;
 	struct nbd_client_flags response;
 	uint32_t client_flags;
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, &handshake, sizeof(handshake));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != sizeof(handshake))
-			goto connection_fail;
-		break;
-	}
+	if (nbd_client_recv(client, &handshake, sizeof(handshake)) == FAILURE)
+		return (FAILURE);
 	nbd_newstyle_negotiation_ntoh(&handshake);
 	if (!nbd_newstyle_negotiation_is_valid(&handshake)) {
 		syslog(LOG_ERR, "%s: invalid handshake", __func__);
@@ -514,14 +534,10 @@ nbd_client_newstyle_handshake(struct nbd_client *client)
 	if (handshake.handshake_flags & NBD_FLAG_NO_ZEROES)
 		client_flags |= NBD_CLIENT_FLAG_NO_ZEROES;
 	nbd_client_flags_set_client_flags(&response, client_flags);
-	len = client->send(client, &response, sizeof(response));
-	if (len != sizeof(response))
-		goto connection_fail;
+	if (nbd_client_send(client, &response, sizeof(response)) == FAILURE)
+		return (FAILURE);
 	client->handshake_flags = handshake.handshake_flags;
 	return (SUCCESS);
-connection_fail:
-	syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-	return (FAILURE);
 }
 
 static inline void
@@ -547,21 +563,12 @@ static int
 nbd_client_send_option(struct nbd_client *client, struct nbd_option *option,
     size_t length, const uint8_t *data)
 {
-	ssize_t len;
-
-	len = client->send(client, option, sizeof(*option));
-	if (len != sizeof(*option))
-		goto connection_fail;
+	if (nbd_client_send(client, option, sizeof(*option)) == FAILURE)
+		return (FAILURE);
 	if (length == 0)
 		return (SUCCESS);
 	assert(data != NULL);
-	len = client->send(client, data, length);
-	if (len != length)
-		goto connection_fail;
-	return (SUCCESS);
-connection_fail:
-	syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-	return (FAILURE);
+	return (nbd_client_send(client, data, length));
 }
 
 static inline void
@@ -662,18 +669,9 @@ nbd_client_recv_option_reply(struct nbd_client *client,
     size_t datalen, uint8_t *data)
 {
 	size_t recvlen;
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, reply, sizeof(*reply));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != sizeof(*reply))
-			goto connection_fail;
-		break;
-	}
+	if (nbd_client_recv(client, reply, sizeof(*reply)) == FAILURE)
+		return (FAILURE);
 	nbd_option_reply_ntoh(reply);
 	if (!nbd_option_reply_is_valid(reply, option)) {
 		syslog(LOG_ERR, "%s: invalid option reply", __func__);
@@ -686,50 +684,71 @@ nbd_client_recv_option_reply(struct nbd_client *client,
 		return (MOREDATA);
 	assert(data != NULL);
 	recvlen = MIN(reply->length, datalen);
-	while (true) {
-		len = client->recv(client, data, recvlen);
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != recvlen)
-			goto connection_fail;
-		break;
-	}
+	if (nbd_client_recv(client, data, recvlen) == FAILURE)
+		return (FAILURE);
 	if (reply->length > datalen)
 		return (MOREDATA);
 	return (SUCCESS);
-connection_fail:
-	syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-	return (FAILURE);
 }
+
+static int
+log_tls_error_cb(const char *str, size_t len, void *u)
+{
+	syslog(LOG_ERR, "%s: %.*s", (const char *)u, (int)len, str);
+	return (1);
+}
+
+#define tls_error(client, ret) ({			\
+	int error = errno;				\
+	ssize_t result = -1;				\
+							\
+	switch (SSL_get_error((client)->ssl, (ret))) {	\
+	case SSL_ERROR_ZERO_RETURN:			\
+		result = 0;				\
+		break;					\
+	case SSL_ERROR_WANT_READ:			\
+	case SSL_ERROR_WANT_WRITE:			\
+		errno = EINTR;				\
+		break;					\
+	case SSL_ERROR_SYSCALL:				\
+		if (error != 0) {			\
+			errno = error;			\
+			break;				\
+		}					\
+		[[fallthrough]];			\
+	default:					\
+		ERR_print_errors_cb(log_tls_error_cb,	\
+		    __DECONST(char *, __func__));	\
+		errno = EIO;				\
+		break;					\
+	}						\
+	result;						\
+})
 
 static ssize_t
 nbd_client_send_tls(struct nbd_client *client, const void *buf, size_t len)
 {
-	size_t amount, resid = len;
+	size_t amount;
+	int ret;
 
-	do {
-		if (SSL_write_ex(client->ssl, buf, resid, &amount) != 1)
-			return (-1);
-		buf += amount;
-		resid -= amount;
-	} while (resid > 0);
-	return (len);
+	errno = 0;
+	ERR_clear_error();
+	if ((ret = SSL_write_ex(client->ssl, buf, len, &amount)) != 1)
+		return (tls_error(client, ret));
+	return (amount);
 }
 
 static ssize_t
 nbd_client_recv_tls(struct nbd_client *client, void *buf, size_t len)
 {
-	size_t amount, resid = len;
+	size_t amount;
+	int ret;
 
-	do {
-		if (SSL_read_ex(client->ssl, buf, resid, &amount) != 1)
-			return (-1);
-		buf += amount;
-		resid -= amount;
-	} while (resid > 0);
-	return (len);
+	errno = 0;
+	ERR_clear_error();
+	if ((ret = SSL_read_ex(client->ssl, buf, len, &amount)) != 1)
+		return (tls_error(client, ret));
+	return (amount);
 }
 
 static int
@@ -802,38 +821,16 @@ nbd_client_recv_export_info(struct nbd_client *client,
 {
 	static const size_t SHORT_INFO_LEN =
 	    sizeof(*info) - sizeof(info->reserved);
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, info, SHORT_INFO_LEN);
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != SHORT_INFO_LEN)
-			goto connection_fail;
-		break;
-	}
+	if (nbd_client_recv(client, info, SHORT_INFO_LEN) == FAILURE)
+		return (FAILURE);
 	nbd_export_info_ntoh(info);
 	client->size = info->size;
 	client->transmission_flags = info->transmission_flags;
 	if ((client->handshake_flags & NBD_FLAG_NO_ZEROES) != 0)
 		return (SUCCESS);
-	while (true) {
-		len = client->recv(client, info->reserved,
-		    sizeof(info->reserved));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != sizeof(info->reserved))
-			goto connection_fail;
-		break;
-	}
-	return (SUCCESS);
-connection_fail:
-	syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-	return (FAILURE);
+	return (nbd_client_recv(client, info->reserved,
+	    sizeof(info->reserved)));
 }
 
 static int
@@ -924,7 +921,6 @@ nbd_client_negotiate_options_fixed_newstyle(struct nbd_client *client,
 	free(buf);
 	for (bool saw_export = false;;) {
 		struct nbd_option_reply reply;
-		ssize_t len;
 		uint16_t info_type;
 
 		if (nbd_client_recv_option_reply(client, &option, &reply, 0,
@@ -964,21 +960,9 @@ nbd_client_negotiate_options_fixed_newstyle(struct nbd_client *client,
 		assert(reply.length >= sizeof(info_type));
 		buf = malloc(reply.length);
 		assert(buf != NULL);
-		while (true) {
-			len = client->recv(client, buf, reply.length);
-			if (atomic_load(&client->disconnect)) {
-				free(buf);
-				return (FAILURE);
-			}
-			if (len == -1 && errno == EINTR)
-				continue;
-			if (len != reply.length) {
-				free(buf);
-				syslog(LOG_ERR, "%s: connection failed: %m",
-				    __func__);
-				return (FAILURE);
-			}
-			break;
+		if (nbd_client_recv(client, buf, reply.length) == FAILURE) {
+			free(buf);
+			return (FAILURE);
 		}
 		info_type = *(uint16_t *)buf;
 		nbd_info_type_ntoh(&info_type);
@@ -1026,7 +1010,6 @@ nbd_client_negotiate_list_fixed_newstyle(struct nbd_client *client,
 	struct nbd_option_reply_server server_export;
 	char *name, *description;
 	size_t resid;
-	ssize_t len;
 	int rc;
 
 	nbd_option_init(&option);
@@ -1075,22 +1058,9 @@ nbd_client_negotiate_list_fixed_newstyle(struct nbd_client *client,
 			resid = server_export.length;
 			name = malloc(resid + 1);
 			assert(name != NULL); /* hard to handle ENOMEM */
-			while (true) {
-				len = client->recv(client, name, resid);
-				if (atomic_load(&client->disconnect)) {
-					free(name);
-					return (FAILURE);
-				}
-				if (len == -1 && errno == EINTR)
-					continue;
-				if (len != resid) {
-					free(name);
-					syslog(LOG_ERR,
-					    "%s: connection failed: %m",
-					    __func__);
-					return (FAILURE);
-				}
-				break;
+			if (nbd_client_recv(client, name, resid) == FAILURE) {
+				free(name);
+				return (FAILURE);
 			}
 			name[resid] = '\0';
 		}
@@ -1100,24 +1070,11 @@ nbd_client_negotiate_list_fixed_newstyle(struct nbd_client *client,
 		else {
 			description = malloc(resid + 1);
 			assert(description != NULL); /* hard to handle ENOMEM */
-			while (true) {
-				len = client->recv(client, description, resid);
-				if (atomic_load(&client->disconnect)) {
-					free(description);
-					free(name);
-					return (FAILURE);
-				}
-				if (len == -1 && errno == EINTR)
-					continue;
-				if (len != resid) {
-					free(description);
-					free(name);
-					syslog(LOG_ERR,
-					    "%s: connection failed: %m",
-					    __func__);
-					return (FAILURE);
-				}
-				break;
+			if (nbd_client_recv(client, description, resid)
+			    == FAILURE) {
+				free(description);
+				free(name);
+				return (FAILURE);
 			}
 			description[resid] = '\0';
 		}
@@ -1148,21 +1105,9 @@ int
 nbd_client_negotiate(struct nbd_client *client, const char *name)
 {
 	struct nbd_handshake_magic handshake;
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, &handshake, sizeof(handshake));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len == -1) {
-			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-			return (FAILURE);
-		}
-		if (len == sizeof(handshake))
-			break;
-	}
+	if (nbd_client_recv(client, &handshake, sizeof(handshake)) == FAILURE)
+		return (FAILURE);
 	nbd_handshake_magic_ntoh(&handshake);
 	if (handshake.magic != NBD_MAGIC) {
 		syslog(LOG_ERR, "%s: handshake failed: invalid magic", __func__);
@@ -1214,21 +1159,9 @@ int
 nbd_client_list(struct nbd_client *client, nbd_client_list_cb cb, void *ctx)
 {
 	struct nbd_handshake_magic handshake;
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, &handshake, sizeof(handshake));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len == -1) {
-			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-			return (FAILURE);
-		}
-		if (len == sizeof(handshake))
-			break;
-	}
+	if (nbd_client_recv(client, &handshake, sizeof(handshake)) == FAILURE)
+		return (FAILURE);
 	nbd_handshake_magic_ntoh(&handshake);
 	if (handshake.magic != NBD_MAGIC) {
 		syslog(LOG_ERR, "%s: handshake failed: invalid magic", __func__);
@@ -1338,7 +1271,6 @@ nbd_client_send_request(struct nbd_client *client, uint16_t command,
 {
 	struct nbd_request request;
 	size_t sendlen;
-	ssize_t len;
 
 	assert(offset + length <= client->size);
 
@@ -1348,26 +1280,21 @@ nbd_client_send_request(struct nbd_client *client, uint16_t command,
 	nbd_request_set_handle(&request, handle);
 	nbd_request_set_offset(&request, offset);
 	nbd_request_set_length(&request, length);
-	len = client->send(client, &request, sizeof(request));
-	if (len != sizeof(request)) {
+	if (nbd_client_send(client, &request, sizeof(request)) == FAILURE) {
 		syslog(LOG_ERR, "%s: failed to send request header", __func__);
-		goto connection_fail;
+		return (FAILURE);
 	}
 	if (datalen == 0)
 		return (SUCCESS);
 	assert(data != NULL);
 	sendlen = MIN(length, datalen);
-	len = client->send(client, data, sendlen);
-	if (len != sendlen) {
+	if (nbd_client_send(client, data, sendlen) == FAILURE) {
 		syslog(LOG_ERR, "%s: failed to send request data", __func__);
-		goto connection_fail;
+		return (FAILURE);
 	}
 	if (sendlen < length)
 		return (MOREDATA);
 	return (SUCCESS);
-connection_fail:
-	syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-	return (FAILURE);
 }
 
 int
@@ -1471,30 +1398,17 @@ int
 nbd_client_recv_reply_header(struct nbd_client *client, uint64_t *handle)
 {
 	struct nbd_reply reply;
-	ssize_t len;
 
-	while (true) {
-		len = client->recv(client, &reply, sizeof(reply));
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != sizeof(reply)) {
-			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-			return (FAILURE);
-		}
-		break;
-	}
+	if (nbd_client_recv(client, &reply, sizeof(reply)) == FAILURE)
+		return (FAILURE);
 	nbd_reply_ntoh(&reply);
 	if (!nbd_reply_is_valid(&reply)) {
 		syslog(LOG_ERR, "%s: invalid reply", __func__);
-		goto bad_reply;
+		nbd_reply_dump(&reply);
+		return (FAILURE);
 	}
 	*handle = reply.handle;
 	return (reply.error);
-bad_reply:
-	nbd_reply_dump(&reply);
-	return (FAILURE);
 }
 
 int
@@ -1502,25 +1416,14 @@ nbd_client_recv_reply_data(struct nbd_client *client, size_t length,
     size_t buflen, uint8_t *buf)
 {
 	size_t recvlen;
-	ssize_t len;
 
 	if (length == 0)
 		return (SUCCESS);
 	assert(buflen > 0);
 	assert(buf != NULL);
 	recvlen = MIN(length, buflen);
-	while (true) {
-		len = client->recv(client, buf, recvlen);
-		if (atomic_load(&client->disconnect))
-			return (FAILURE);
-		if (len == -1 && errno == EINTR)
-			continue;
-		if (len != recvlen) {
-			syslog(LOG_ERR, "%s: connection failed: %m", __func__);
-			return (FAILURE);
-		}
-		break;
-	}
+	if (nbd_client_recv(client, buf, recvlen) == FAILURE)
+		return (FAILURE);
 	if (length > buflen)
 		return (MOREDATA);
 	return (SUCCESS);
