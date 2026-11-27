@@ -710,7 +710,7 @@ nbd_client_send_tls(struct nbd_client *client, const void *buf, size_t len)
 	size_t amount, resid = len;
 
 	do {
-		if (SSL_write_ex(client->ssl, buf, len, &amount) != 1)
+		if (SSL_write_ex(client->ssl, buf, resid, &amount) != 1)
 			return (-1);
 		buf += amount;
 		resid -= amount;
@@ -724,7 +724,7 @@ nbd_client_recv_tls(struct nbd_client *client, void *buf, size_t len)
 	size_t amount, resid = len;
 
 	do {
-		if (SSL_read_ex(client->ssl, buf, len, &amount) != 1)
+		if (SSL_read_ex(client->ssl, buf, resid, &amount) != 1)
 			return (-1);
 		buf += amount;
 		resid -= amount;
