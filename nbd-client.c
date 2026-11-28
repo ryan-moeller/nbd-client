@@ -130,6 +130,7 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 			syslog(LOG_ERR,
 			    "%s: failed to set socket option TCP_NODELAY: %m",
 			    __func__);
+			close(sock);
 			return (FAILURE);
 		}
 		if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on))
@@ -137,6 +138,7 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 			syslog(LOG_ERR,
 			    "%s: failed to set socket option SO_KEEPALIVE: %m",
 			    __func__);
+			close(sock);
 			return (FAILURE);
 		}
 
@@ -146,6 +148,7 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 			syslog(LOG_ERR,
 			    "%s: failed to set socket option SO_SNDBUF: %m",
 			    __func__);
+			close(sock);
 			return (FAILURE);
 		}
 
@@ -155,6 +158,7 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 			syslog(LOG_ERR,
 			    "%s: failed to set socket option SO_RCVBUF: %m",
 			    __func__);
+			close(sock);
 			return (FAILURE);
 		}
 	}
