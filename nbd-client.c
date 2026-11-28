@@ -171,6 +171,7 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 	assert(client->host != NULL);
 	client->send = nbd_client_send_sys;
 	client->recv = nbd_client_recv_sys;
+	atomic_store(&client->disconnect, false);
 	return (SUCCESS);
 }
 
