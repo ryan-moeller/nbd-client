@@ -163,6 +163,7 @@ enum connection_state {
 	SOFT_DISCONNECTING,
 	HARD_DISCONNECTING,
 	DISCONNECTED,
+	DEFUNCT,
 };
 
 struct connection {
@@ -468,7 +469,8 @@ restart:
 		connection_state_degrade(conn, HARD_DISCONNECTING);
 	/* Wait for the receiver thread to drain the inflight queue. */
 	pthread_mutex_lock(&conn->inflight.lock);
-	pthread_cond_wait(&conn->shutdown_cond, &conn->inflight.lock);
+	while (connection_state_load(conn) != DISCONNECTED)
+		pthread_cond_wait(&conn->shutdown_cond, &conn->inflight.lock);
 	pthread_mutex_unlock(&conn->inflight.lock);
 	while (!atomic_load(&disconnect)) {
 		struct addrinfo hints, *ai, *ai1;
@@ -526,7 +528,7 @@ restart:
 		goto restart;
 	}
 	/* Resume the receiver thread if waiting so it can exit. */
-	pthread_cond_signal(&conn->reconnect_cond);
+	connection_state_signal(conn, DEFUNCT, &conn->reconnect_cond);
 	return (NULL);
 }
 
@@ -623,9 +625,12 @@ restart:
 	if (!atomic_load(&disconnect)) {
 		/* Wait for the sender thread to reconnect. */
 		pthread_mutex_lock(&conn->inflight.lock);
-		pthread_cond_wait(&conn->reconnect_cond, &conn->inflight.lock);
+		while (connection_state_load(conn) == DISCONNECTED) {
+			pthread_cond_wait(&conn->reconnect_cond,
+			    &conn->inflight.lock);
+		}
 		pthread_mutex_unlock(&conn->inflight.lock);
-		if (connection_state_load(conn) != DISCONNECTED)
+		if (connection_state_load(conn) != DEFUNCT)
 			goto restart;
 	}
 	return (NULL);
@@ -1120,7 +1125,7 @@ main(int argc, char *argv[])
 		}
 	}
 
-	if (disconnect)
+	if (atomic_load(&disconnect))
 		syslog(LOG_WARNING, "%s: interrupted", __func__);
 
 	for (int i = 0; i < MAX_QUEUE_DEPTH; i++) {
@@ -1137,7 +1142,7 @@ destroy:
 disconnect:
 	for (int i = 0; i < nconns; i++) {
 		conn = &connections[i];
-		if (connection_state_load(conn) == DISCONNECTED)
+		if (connection_state_load(conn) >= DISCONNECTED)
 			continue;
 		if (nbd_client_send_disconnect(conn->nbd) == FAILURE)
 			retval = FAILURE;
