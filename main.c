@@ -452,6 +452,7 @@ restart:
 	pthread_mutex_unlock(&conn->inflight.lock);
 	while (!atomic_load(&disconnect)) {
 		struct addrinfo hints, *ai, *ai1;
+		uint64_t oldsize;
 
 		/* Try to reconnect. */
 		memset(&hints, 0, sizeof(hints));
@@ -485,9 +486,17 @@ restart:
 			nbd_client_shutdown(conn->nbd);
 			break;
 		}
+		oldsize = nbd_client_get_size(conn->nbd);
 		if (nbd_client_negotiate(conn->nbd, name) == FAILURE) {
 			syslog(LOG_ERR, "%s: failed to negotiate options",
 			    __func__);
+			nbd_client_send_disconnect(conn->nbd);
+			nbd_client_shutdown(conn->nbd);
+			break;
+		}
+		if (nbd_client_get_size(conn->nbd) != oldsize) {
+			syslog(LOG_ERR, "%s: export size changed (%lu -> %lu)",
+			    __func__, oldsize, nbd_client_get_size(conn->nbd));
 			nbd_client_send_disconnect(conn->nbd);
 			nbd_client_shutdown(conn->nbd);
 			break;
