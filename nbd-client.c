@@ -85,6 +85,7 @@ nbd_client_init(struct nbd_client *client, SSL_CTX *ssl_ctx,
 {
 	assert(sndbuf != 0);
 	assert(rcvbuf != 0);
+	client->sock = -1;
 	client->ssl_ctx = ssl_ctx;
 	client->sndbuf = sndbuf;
 	client->rcvbuf = rcvbuf;
@@ -212,7 +213,10 @@ nbd_client_recv(struct nbd_client *client, void *buf, size_t len)
 void
 nbd_client_close(struct nbd_client *client)
 {
+	if (client->sock == -1)
+		return;
 	close(client->sock);
+	client->sock = -1;
 }
 
 int
@@ -269,15 +273,12 @@ struct addrinfo *
 nbd_client_connect(struct nbd_client *client, cap_channel_t *capnet,
     const char *host, struct addrinfo *ai)
 {
-	int sock;
-
 	for (; ai != NULL; ai = ai->ai_next) {
 		if (nbd_client_socket(client, host, ai) == FAILURE)
 			continue;
-		sock = client->sock;
-		if (cap_connect(capnet, sock, ai->ai_addr, ai->ai_addrlen)
-		    == FAILURE) {
-			close(sock);
+		if (cap_connect(capnet, client->sock, ai->ai_addr,
+		    ai->ai_addrlen) == FAILURE) {
+			nbd_client_close(client);
 			continue;
 		}
 		break;
