@@ -103,7 +103,7 @@ nbd_client_free(struct nbd_client *client)
 static ssize_t
 nbd_client_send_sys(struct nbd_client *client, const void *buf, size_t len)
 {
-	return (send(client->sock, buf, len, MSG_NOSIGNAL));
+	return (send(client->sock, buf, len, 0));
 }
 
 static ssize_t
@@ -122,6 +122,14 @@ nbd_client_socket(struct nbd_client *client, const char *host,
 	sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 	if (sock == FAILURE) {
 		syslog(LOG_ERR, "%s: failed to create socket: %m", __func__);
+		return (FAILURE);
+	}
+	if (setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on))
+	    == FAILURE) {
+		syslog(LOG_ERR,
+		    "%s: failed to set socket option SO_NOSIGPIPE: %m",
+		    __func__);
+		close(sock);
 		return (FAILURE);
 	}
 	if (ai->ai_family != AF_UNIX) {
