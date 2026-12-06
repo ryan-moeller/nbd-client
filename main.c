@@ -559,7 +559,6 @@ nbd_error_to_errno(int error)
 	switch (error) {
 	case NBD_EOVERFLOW: return (EOVERFLOW);
 	case NBD_ENOTSUP: return (EOPNOTSUPP);
-	case NBD_ESHUTDOWN: return (ESHUTDOWN);
 	default: return (error);
 	}
 }
@@ -594,9 +593,13 @@ restart:
 			connection_ggio_done(conn, ggio, EOPNOTSUPP);
 			continue;
 		}
-		if (result != SUCCESS) {
-			/* TODO: does every error require disconnection? */
+		if (result == NBD_ESHUTDOWN) {
+			/* Requeue the request and disconnect as required. */
 			connection_state_degrade(conn, SOFT_DISCONNECTING);
+			connection_ggio_done(conn, ggio, EAGAIN);
+			continue;
+		}
+		if (result != SUCCESS) {
 			connection_ggio_done(conn, ggio,
 			    nbd_error_to_errno(result));
 			continue;
