@@ -283,10 +283,17 @@ ggio_release(struct ggio *ggio)
 		ggioq_enqueue(&ggio_freelist, ggio);
 }
 
+/*
+ * Set when the device was destroyed by someone else.  We must not destroy it on
+ * exit then, because the unit number may have been reused.
+ */
+static _Atomic(bool) device_removed;
+
 static inline struct ggio *
 ggio_start(void)
 {
 	struct ggio *ggio;
+	int error;
 
 	ggio = ggioq_dequeue(&ggio_freelist, &disconnect);
 	if (ggio == NULL)
@@ -294,13 +301,16 @@ ggio_start(void)
 	atomic_store(&ggio->refs, 1);
 	ggio->io.gctl_length = maxphys;
 	ggio->io.gctl_error = SUCCESS;
-	if (ggate_context_ioctl(ggate, G_GATE_CMD_START, &ggio->io)
-	    == FAILURE) {
-		syslog(LOG_ERR, "%s: ggate_context_ioctl failed", __func__);
-		ggio_release(ggio);
-		return (NULL);
-	}
-	return (ggio);
+	error = ggate_context_start(ggate, &ggio->io);
+	if (error == SUCCESS)
+		return (ggio);
+	syslog(LOG_ERR, "%s: failed to get a request: %s", __func__,
+	    strerror(error));
+	if (error == ENXIO || error == ECANCELED)
+		atomic_store(&device_removed, true);
+	atomic_store(&disconnect, true);
+	ggio_release(ggio);
+	return (NULL);
 }
 
 static inline int
@@ -421,17 +431,8 @@ sender(void *arg)
 restart:
 	while (connection_sending(conn)) {
 		ggio = ggio_start();
-		if (ggio == NULL) {
-			if (!atomic_load(&disconnect))
-				connection_state_degrade(conn,
-				    HARD_DISCONNECTING);
+		if (ggio == NULL)
 			break;
-		}
-		/* ???: is this really how this works? */
-		if (ggio->io.gctl_error != SUCCESS) {
-			connection_ggio_done(conn, ggio, ggio->io.gctl_error);
-			break;
-		}
 		/*
 		 * Wait for inflight IO to complete before issuing flush when
 		 * multiple connections are in use.
@@ -521,7 +522,8 @@ restart:
 		else
 			connection_state_degrade(conn, HARD_DISCONNECTING);
 	}
-	if (connection_state_load(conn) != SOFT_DRAINING)
+	if (connection_state_load(conn) != SOFT_DRAINING ||
+	    atomic_load(&device_removed))
 		nbd_client_shutdown(conn->nbd);
 	/* Wait for the receiver thread to drain the inflight queue. */
 	pthread_mutex_lock(&conn->inflight.lock);
@@ -533,6 +535,12 @@ restart:
 	while (!atomic_load(&disconnect)) {
 		struct addrinfo hints, *ai, *ai1;
 
+		if (!ggate_context_device_exists(ggate)) {
+			syslog(LOG_ERR, "%s: device was removed", __func__);
+			atomic_store(&device_removed, true);
+			atomic_store(&disconnect, true);
+			break;
+		}
 		/* Try to reconnect. */
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_flags = AI_CANONNAME;
@@ -1206,8 +1214,10 @@ main(int argc, char *argv[])
 	free(freelist);
 
 destroy:
-	ggate_context_cancel(ggate, 0);
-	ggate_context_destroy_device(ggate, true);
+	if (!atomic_load(&device_removed)) {
+		ggate_context_cancel(ggate, 0);
+		ggate_context_destroy_device(ggate, true);
+	}
 
 disconnect:
 	for (int i = 0; i < nconns; i++) {

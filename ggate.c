@@ -11,6 +11,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
@@ -130,8 +131,10 @@ ggate_context_ioctl(struct ggate_context *ctx, uint64_t req, void *data)
 	while (ioctl(ctx->ctl, req, data) == FAILURE) {
 		if (errno == EINTR)
 			continue;
+		error = errno;
 		syslog(LOG_ERR, "%s: ioctl failed (/dev/%s): %m",
 		    __func__, G_GATE_CTL_NAME);
+		errno = error;
 		return (FAILURE);
 	}
 	return (SUCCESS);
@@ -231,4 +234,25 @@ ggate_context_cancel(struct ggate_context *ctx, uintptr_t seq)
 		return (FAILURE);
 	}
 	return (SUCCESS);
+}
+
+bool
+ggate_context_device_exists(struct ggate_context *ctx)
+{
+	/* No request has this sequence number, so nothing is canceled. */
+	struct g_gate_ctl_cancel ggioc = {
+		.gctl_version = G_GATE_VERSION,
+		.gctl_unit = ctx->unit,
+		.gctl_seq = UINTPTR_MAX,
+	};
+
+	return (ggate_context_ioctl(ctx, G_GATE_CMD_CANCEL, &ggioc) == SUCCESS);
+}
+
+int
+ggate_context_start(struct ggate_context *ctx, struct g_gate_ctl_io *io)
+{
+	if (ggate_context_ioctl(ctx, G_GATE_CMD_START, io) == FAILURE)
+		return (errno);
+	return (io->gctl_error);
 }
