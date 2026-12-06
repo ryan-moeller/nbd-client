@@ -807,25 +807,29 @@ nbd_client_starttls(struct nbd_client *client)
 		return (FAILURE);
 	ssl = SSL_new(client->ssl_ctx);
 	if (ssl == NULL) {
-		ERR_print_errors_fp(stderr);
+		ERR_print_errors_cb(log_tls_error_cb,
+		    __DECONST(char *, __func__));
 		syslog(LOG_ERR, "%s: SSL_new failed", __func__);
 		return (FAILURE);
 	}
 	if (SSL_set_tlsext_host_name(ssl, client->host) != 1) {
-		ERR_print_errors_fp(stderr);
+		ERR_print_errors_cb(log_tls_error_cb,
+		    __DECONST(char *, __func__));
 		SSL_free(ssl);
 		syslog(LOG_ERR, "%s: failed to set TLS server name", __func__);
 		return (FAILURE);
 	}
 	if (SSL_set_fd(ssl, client->sock) != 1) {
-		ERR_print_errors_fp(stderr);
+		ERR_print_errors_cb(log_tls_error_cb,
+		    __DECONST(char *, __func__));
 		SSL_free(ssl);
 		syslog(LOG_ERR, "%s: failed to set TLS socket file descriptor",
 		    __func__);
 		return (FAILURE);
 	}
 	if (SSL_connect(ssl) != 1) {
-		ERR_print_errors_fp(stderr);
+		ERR_print_errors_cb(log_tls_error_cb,
+		    __DECONST(char *, __func__));
 		SSL_free(ssl);
 		syslog(LOG_ERR, "%s: TLS handshake failed", __func__);
 		return (FAILURE);
