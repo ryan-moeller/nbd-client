@@ -787,15 +787,16 @@ list_exports(SSL_CTX *ssl_ctx)
 	freeaddrinfo(ai);
 	if (ai1 == NULL)
 		goto close;
-	if (nbd_client_rights_limit(nbd) == SUCCESS)
-		retval = nbd_client_list(nbd, list_callback, NULL);
+	if (nbd_client_rights_limit(nbd) == SUCCESS &&
+	    nbd_client_list(nbd, list_callback, NULL) == SUCCESS)
+		retval = EXIT_SUCCESS;
 	nbd_client_abort(nbd);
 	nbd_client_shutdown(nbd);
 close:
 	nbd_client_close(nbd);
 	SSL_CTX_free(ssl_ctx);
 	if (retval == EXIT_FAILURE)
-		syslog(LOG_ERR, "%s: failed to connect to server (%s:%s)",
+		syslog(LOG_ERR, "%s: failed to list exports (%s:%s)",
 		    __func__, host, port);
 	return (retval);
 }
