@@ -371,7 +371,8 @@ static void *
 sender(void *arg)
 {
 	struct connection *conn = arg;
-	struct ggio *ggio;
+	struct ggio *found, *ggio;
+	uint64_t seq;
 	int error, result;
 
 restart:
@@ -408,12 +409,15 @@ restart:
 			} else
 				pthread_rwlock_rdlock(&flush_lock);
 		}
+		/* The ggio may be recycled once it is in the inflight queue. */
+		seq = ggio->io.gctl_seq;
 		/* Enqueue to inflight before sending to avoid racing. */
 		ggioq_enqueue(&conn->inflight, ggio);
 		/* For multi-connection flush we unlock after sending. */
 		if (nconns > 1 && ggio->io.gctl_cmd != BIO_FLUSH)
 			pthread_rwlock_unlock(&flush_lock);
-		error = EIO;
+		/* Requeue the request if the connection fails. */
+		error = EAGAIN;
 		switch (ggio->io.gctl_cmd) {
 		case BIO_READ:
 			result = nbd_client_send_read(conn->nbd,
@@ -434,16 +438,12 @@ restart:
 			    ggio->io.gctl_seq,
 			    ggio->io.gctl_offset,
 			    ggio->io.gctl_length);
-			if (result == EOPNOTSUPP)
-				error = EOPNOTSUPP;
 			break;
 		case BIO_FLUSH:
 			result = nbd_client_send_flush(conn->nbd,
 			    ggio->io.gctl_seq);
 			if (nconns > 1)
 				pthread_rwlock_unlock(&flush_lock);
-			if (result == EOPNOTSUPP)
-				error = EOPNOTSUPP;
 			break;
 		case BIO_GETATTR:
 			/* TODO in kernel */
@@ -451,15 +451,23 @@ restart:
 			syslog(LOG_NOTICE, "%s: unsupported operation: %s (%d)",
 			    __func__, bio_cmd_string(ggio->io.gctl_cmd),
 			    ggio->io.gctl_cmd);
-			result = FAILURE;
-			error = EOPNOTSUPP;
+			result = EOPNOTSUPP;
 			break;
 		}
 		if (result != SUCCESS) {
-			ggioq_remove(&conn->inflight, ggio);
-			connection_ggio_done(conn, ggio, error);
-			connection_state_degrade(conn, HARD_DISCONNECTING);
-			break;
+			if (result == EOPNOTSUPP)
+				error = EOPNOTSUPP;
+			/* The receiver may have taken it already. */
+			found = ggioq_find(&conn->inflight, seq);
+			if (found != NULL) {
+				assert(found == ggio);
+				connection_ggio_done(conn, ggio, error);
+			}
+			if (result == FAILURE) {
+				connection_state_degrade(conn,
+				    HARD_DISCONNECTING);
+				break;
+			}
 		}
 	}
 	/* Initiate a soft disconnect, unless we are already in worse state. */
@@ -603,7 +611,7 @@ restart:
 				syslog(LOG_ERR,
 				    "%s: failed to receive reply data",
 				    __func__);
-				connection_ggio_done(conn, ggio, EIO);
+				connection_ggio_done(conn, ggio, EAGAIN);
 				break;
 			}
 		}
