@@ -813,7 +813,7 @@ main(int argc, char *argv[])
 	struct addrinfo hints, *ai, *ai1;
 	size_t page_size;
 	uint64_t size;
-	uint32_t minbs, prefbs, sector_size;
+	uint32_t flags, minbs, prefbs, sector_size;
 	bool daemonize, list;
 	int result, retval, unit;
 
@@ -1063,8 +1063,13 @@ main(int argc, char *argv[])
 	else
 		sector_size = MAX(minbs, sector_size);
 
-	if (ggate_context_create_device(ggate, ident, size, sector_size,
-	    DEFAULT_GGATE_FLAGS) == FAILURE) {
+	flags = DEFAULT_GGATE_FLAGS;
+	if (nbd_client_get_transmission_flags(connections[0].nbd) &
+	    NBD_FLAG_READ_ONLY)
+		flags |= G_GATE_FLAG_READONLY;
+
+	if (ggate_context_create_device(ggate, ident, size, sector_size, flags)
+	    == FAILURE) {
 		syslog(LOG_ERR, "%s: failed to create ggate device", __func__);
 		goto disconnect;
 	}
