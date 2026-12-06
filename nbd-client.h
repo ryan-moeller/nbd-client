@@ -27,6 +27,7 @@ void nbd_client_close(nbd_client_t client);
 int nbd_client_rights_limit(nbd_client_t client);
 
 uint64_t nbd_client_get_size(nbd_client_t client);
+uint16_t nbd_client_get_transmission_flags(nbd_client_t client);
 void nbd_client_get_block_sizes(nbd_client_t client, uint32_t *minbs,
     uint32_t *prefbs, uint32_t *maxpl);
 

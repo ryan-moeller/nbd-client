@@ -252,6 +252,12 @@ nbd_client_get_size(struct nbd_client *client)
 	return (client->size);
 }
 
+uint16_t
+nbd_client_get_transmission_flags(struct nbd_client *client)
+{
+	return (client->transmission_flags);
+}
+
 void
 nbd_client_get_block_sizes(struct nbd_client *client, uint32_t *minbs,
     uint32_t *prefbs, uint32_t *maxpl)
