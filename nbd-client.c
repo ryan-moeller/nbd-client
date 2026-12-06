@@ -677,6 +677,19 @@ nbd_option_reply_dump(struct nbd_option_reply *reply)
 	syslog(LOG_DEBUG, "\tlength: %u", reply->length);
 }
 
+static inline bool
+nbd_option_reply_length_is_valid(struct nbd_option_reply *reply,
+    uint32_t expected)
+{
+	if (reply->length != expected) {
+		syslog(LOG_ERR, "%s: invalid length: %u (expected %u)",
+		    __func__, reply->length, expected);
+		nbd_option_reply_dump(reply);
+		return (false);
+	}
+	return (true);
+}
+
 static int
 nbd_client_recv_option_reply(struct nbd_client *client,
     struct nbd_option *option, struct nbd_option_reply *reply,
@@ -790,6 +803,8 @@ nbd_client_starttls(struct nbd_client *client)
 		syslog(LOG_ERR, "%s: server does not support TLS", __func__);
 		return (FAILURE);
 	}
+	if (!nbd_option_reply_length_is_valid(&reply, 0))
+		return (FAILURE);
 	ssl = SSL_new(client->ssl_ctx);
 	if (ssl == NULL) {
 		ERR_print_errors_fp(stderr);
@@ -941,6 +956,8 @@ nbd_client_negotiate_options_fixed_newstyle(struct nbd_client *client,
 		    NULL) == FAILURE)
 			return (FAILURE);
 		if (reply.type == NBD_REPLY_ACK) {
+			if (!nbd_option_reply_length_is_valid(&reply, 0))
+				return (FAILURE);
 			if (!saw_export) {
 				syslog(LOG_ERR,
 				    "%s: negotiation ended prematurely",
@@ -971,7 +988,12 @@ nbd_client_negotiate_options_fixed_newstyle(struct nbd_client *client,
 			nbd_option_reply_dump(&reply);
 			return (FAILURE);
 		}
-		assert(reply.length >= sizeof(info_type));
+		if (reply.length < sizeof(info_type)) {
+			syslog(LOG_ERR, "%s: server reply is too small",
+			    __func__);
+			nbd_option_reply_dump(&reply);
+			return (FAILURE);
+		}
 		buf = malloc(reply.length);
 		assert(buf != NULL);
 		if (nbd_client_recv(client, buf, reply.length) == FAILURE) {
@@ -984,6 +1006,11 @@ nbd_client_negotiate_options_fixed_newstyle(struct nbd_client *client,
 		case NBD_INFO_EXPORT: {
 			struct nbd_info_export *export = (void *)buf;
 
+			if (!nbd_option_reply_length_is_valid(&reply,
+			    sizeof(*export))) {
+				free(buf);
+				return (FAILURE);
+			}
 			nbd_info_export_ntoh(export);
 			client->size = export->size;
 			client->transmission_flags = export->transmission_flags;
@@ -993,6 +1020,11 @@ nbd_client_negotiate_options_fixed_newstyle(struct nbd_client *client,
 		case NBD_INFO_BLOCK_SIZE: {
 			struct nbd_info_block_size *bs = (void *)buf;
 
+			if (!nbd_option_reply_length_is_valid(&reply,
+			    sizeof(*bs))) {
+				free(buf);
+				return (FAILURE);
+			}
 			nbd_info_block_size_ntoh(bs);
 			client->minimum_blocksize = bs->minimum_blocksize;
 			client->preferred_blocksize = bs->preferred_blocksize;
@@ -1041,8 +1073,11 @@ nbd_client_negotiate_list_fixed_newstyle(struct nbd_client *client,
 			    __func__);
 			return (FAILURE);
 		}
-		if (reply.type == NBD_REPLY_ACK)
+		if (reply.type == NBD_REPLY_ACK) {
+			if (!nbd_option_reply_length_is_valid(&reply, 0))
+				return (FAILURE);
 			break;
+		}
 		/* TODO: check for error, receive error string */
 		if (reply.type != NBD_REPLY_SERVER) {
 			const char *msg;
@@ -1065,7 +1100,14 @@ nbd_client_negotiate_list_fixed_newstyle(struct nbd_client *client,
 			return (FAILURE);
 		}
 		nbd_option_reply_server_ntoh(&server_export);
-		assert((server_export.length + 4) <= reply.length);
+		if (reply.length < sizeof(server_export) ||
+		    server_export.length >
+		    reply.length - sizeof(server_export)) {
+			syslog(LOG_ERR, "%s: server reply is too small",
+			    __func__);
+			nbd_option_reply_dump(&reply);
+			return (FAILURE);
+		}
 		if (server_export.length == 0)
 			name = NULL;
 		else {
