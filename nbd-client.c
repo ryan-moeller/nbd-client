@@ -1475,6 +1475,11 @@ nbd_client_recv_reply_header(struct nbd_client *client, uint64_t *handle)
 		return (FAILURE);
 	}
 	*handle = reply.handle;
+	if (reply.error != SUCCESS && nbd_reply_error_string(&reply) == NULL) {
+		syslog(LOG_NOTICE, "%s: unknown error: %u", __func__,
+		    reply.error);
+		return (NBD_EINVAL);
+	}
 	return (reply.error);
 }
 
