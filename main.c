@@ -365,6 +365,30 @@ connection_sending(struct connection *conn)
 	    !atomic_load(&disconnect));
 }
 
+/*
+ * Check that a newly negotiated connection can be used for our device.
+ */
+static bool
+connection_export_is_valid(struct connection *conn, uint64_t size)
+{
+	uint64_t newsize = nbd_client_get_size(conn->nbd);
+	uint16_t flags = nbd_client_get_transmission_flags(conn->nbd);
+
+	if (newsize != size) {
+		syslog(LOG_ERR, "%s: export size changed (%lu -> %lu)",
+		    __func__, size, newsize);
+		return (false);
+	}
+	/* Otherwise a flush may not cover writes from other connections. */
+	if (nconns > 1 && (flags & NBD_FLAG_CAN_MULTI_CONN) == 0) {
+		syslog(LOG_ERR,
+		    "%s: export does not support multiple connections",
+		    __func__);
+		return (false);
+	}
+	return (true);
+}
+
 static const char *name, *host, *port;
 
 static void *
@@ -524,9 +548,7 @@ restart:
 			nbd_client_shutdown(conn->nbd);
 			break;
 		}
-		if (nbd_client_get_size(conn->nbd) != oldsize) {
-			syslog(LOG_ERR, "%s: export size changed (%lu -> %lu)",
-			    __func__, oldsize, nbd_client_get_size(conn->nbd));
+		if (!connection_export_is_valid(conn, oldsize)) {
 			nbd_client_send_disconnect(conn->nbd);
 			nbd_client_shutdown(conn->nbd);
 			break;
@@ -1058,6 +1080,10 @@ main(int argc, char *argv[])
 	}
 
 	size = nbd_client_get_size(connections[0].nbd);
+	for (int i = 0; i < nconns; i++) {
+		if (!connection_export_is_valid(&connections[i], size))
+			goto disconnect;
+	}
 	nbd_client_get_block_sizes(connections[0].nbd, &minbs, &prefbs, NULL);
 	/* NBD recommends clients enforce minimum 512 bytes for sector size. */
 	minbs = MAX(minbs, DEFAULT_SECTOR_SIZE);
