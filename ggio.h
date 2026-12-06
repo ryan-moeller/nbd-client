@@ -19,6 +19,7 @@
 struct ggio {
 	struct g_gate_ctl_io io;
 	TAILQ_ENTRY(ggio) link;
+	_Atomic(unsigned) refs;
 };
 
 struct ggioq {

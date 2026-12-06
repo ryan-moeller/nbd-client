@@ -129,8 +129,8 @@ static unsigned long maxphys;
  *
  * The freelist is populated with initialized ggio structures during setup.
  * We take a ggio from the freelist and wait for ggate to issue IO with it, then
- * we put it in the connection's inflight queue.  After completion the ggio is
- * returned to the freelist.
+ * we put it in the connection's inflight queue.  After completion, and once the
+ * sender is done with it, the ggio is returned to the freelist.
  */
 static struct ggioq ggio_freelist;
 
@@ -265,6 +265,22 @@ bio_cmd_string(uint16_t cmd)
 	}
 }
 
+static inline void
+ggio_hold(struct ggio *ggio)
+{
+	atomic_fetch_add(&ggio->refs, 1);
+}
+
+/*
+ * Drop a reference, returning the ggio to the freelist if it was the last.
+ */
+static inline void
+ggio_release(struct ggio *ggio)
+{
+	if (atomic_fetch_sub(&ggio->refs, 1) == 1)
+		ggioq_enqueue(&ggio_freelist, ggio);
+}
+
 static inline struct ggio *
 ggio_start(void)
 {
@@ -273,12 +289,13 @@ ggio_start(void)
 	ggio = ggioq_dequeue(&ggio_freelist, &disconnect);
 	if (ggio == NULL)
 		return (NULL);
+	atomic_store(&ggio->refs, 1);
 	ggio->io.gctl_length = maxphys;
 	ggio->io.gctl_error = SUCCESS;
 	if (ggate_context_ioctl(ggate, G_GATE_CMD_START, &ggio->io)
 	    == FAILURE) {
 		syslog(LOG_ERR, "%s: ggate_context_ioctl failed", __func__);
-		ggioq_enqueue(&ggio_freelist, ggio);
+		ggio_release(ggio);
 		return (NULL);
 	}
 	return (ggio);
@@ -291,10 +308,10 @@ ggio_done(struct ggio *ggio, int error)
 	if (ggate_context_ioctl(ggate, G_GATE_CMD_DONE, &ggio->io)
 	    == FAILURE) {
 		syslog(LOG_ERR, "%s: ggate_context_ioctl failed", __func__);
-		ggioq_enqueue(&ggio_freelist, ggio);
+		ggio_release(ggio);
 		return (FAILURE);
 	}
-	ggioq_enqueue(&ggio_freelist, ggio);
+	ggio_release(ggio);
 	return (SUCCESS);
 }
 
@@ -396,7 +413,7 @@ sender(void *arg)
 {
 	struct connection *conn = arg;
 	struct ggio *found, *ggio;
-	uint64_t oldsize, seq;
+	uint64_t oldsize;
 	int error, result;
 
 restart:
@@ -433,8 +450,8 @@ restart:
 			} else
 				pthread_rwlock_rdlock(&flush_lock);
 		}
-		/* The ggio may be recycled once it is in the inflight queue. */
-		seq = ggio->io.gctl_seq;
+		/* The server may reply before we are done sending. */
+		ggio_hold(ggio);
 		/* Enqueue to inflight before sending to avoid racing. */
 		ggioq_enqueue(&conn->inflight, ggio);
 		/* For multi-connection flush we unlock after sending. */
@@ -482,16 +499,16 @@ restart:
 			if (result == EOPNOTSUPP)
 				error = EOPNOTSUPP;
 			/* The receiver may have taken it already. */
-			found = ggioq_find(&conn->inflight, seq);
+			found = ggioq_find(&conn->inflight, ggio->io.gctl_seq);
 			if (found != NULL) {
 				assert(found == ggio);
 				connection_ggio_done(conn, ggio, error);
 			}
-			if (result == FAILURE) {
-				connection_state_degrade(conn,
-				    HARD_DISCONNECTING);
-				break;
-			}
+		}
+		ggio_release(ggio);
+		if (result == FAILURE) {
+			connection_state_degrade(conn, HARD_DISCONNECTING);
+			break;
 		}
 	}
 	/* Initiate a soft disconnect, unless we are already in worse state. */
