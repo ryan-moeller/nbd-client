@@ -396,7 +396,7 @@ sender(void *arg)
 {
 	struct connection *conn = arg;
 	struct ggio *found, *ggio;
-	uint64_t seq;
+	uint64_t oldsize, seq;
 	int error, result;
 
 restart:
@@ -504,9 +504,10 @@ restart:
 	while (connection_state_load(conn) != DISCONNECTED)
 		pthread_cond_wait(&conn->shutdown_cond, &conn->inflight.lock);
 	pthread_mutex_unlock(&conn->inflight.lock);
+	/* A failed negotiation can change the size, so save it up front. */
+	oldsize = nbd_client_get_size(conn->nbd);
 	while (!atomic_load(&disconnect)) {
 		struct addrinfo hints, *ai, *ai1;
-		uint64_t oldsize;
 
 		/* Try to reconnect. */
 		memset(&hints, 0, sizeof(hints));
@@ -540,13 +541,14 @@ restart:
 			nbd_client_shutdown(conn->nbd);
 			break;
 		}
-		oldsize = nbd_client_get_size(conn->nbd);
 		if (nbd_client_negotiate(conn->nbd, name) == FAILURE) {
-			syslog(LOG_ERR, "%s: failed to negotiate options",
-			    __func__);
-			nbd_client_send_disconnect(conn->nbd);
-			nbd_client_shutdown(conn->nbd);
-			break;
+			syslog(LOG_NOTICE,
+			    "%s: failed to negotiate options "
+			    "(retrying in %u seconds)", __func__,
+			    RECONNECT_RETRY_DELAY);
+			nbd_client_close(conn->nbd);
+			sleep(RECONNECT_RETRY_DELAY);
+			continue;
 		}
 		if (!connection_export_is_valid(conn, oldsize)) {
 			nbd_client_send_disconnect(conn->nbd);
