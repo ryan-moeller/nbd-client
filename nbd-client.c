@@ -1439,6 +1439,7 @@ nbd_reply_error_string(struct nbd_reply *reply)
 	CASE_MESSAGE(NBD_EINVAL);
 	CASE_MESSAGE(NBD_ENOSPC);
 	CASE_MESSAGE(NBD_EOVERFLOW);
+	CASE_MESSAGE(NBD_ENOTSUP);
 	CASE_MESSAGE(NBD_ESHUTDOWN);
 #undef CASE_MESSAGE
 	default: return (NULL);

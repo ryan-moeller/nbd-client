@@ -520,6 +520,7 @@ nbd_error_to_errno(int error)
 {
 	switch (error) {
 	case NBD_EOVERFLOW: return (EOVERFLOW);
+	case NBD_ENOTSUP: return (EOPNOTSUPP);
 	case NBD_ESHUTDOWN: return (ESHUTDOWN);
 	default: return (error);
 	}
