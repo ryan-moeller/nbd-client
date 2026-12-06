@@ -58,10 +58,9 @@ static inline void
 ggioq_enqueue(struct ggioq *ggioq, struct ggio *ggio)
 {
 	pthread_mutex_lock(&ggioq->lock);
-	if (TAILQ_EMPTY(&ggioq->head))
-		pthread_cond_signal(&ggioq->cond);
 	TAILQ_INSERT_TAIL(&ggioq->head, ggio, link);
 	pthread_mutex_unlock(&ggioq->lock);
+	pthread_cond_signal(&ggioq->cond);
 }
 
 static inline struct ggio *
