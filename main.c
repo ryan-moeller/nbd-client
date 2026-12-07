@@ -161,6 +161,7 @@ static _Atomic(int) flush_error;
 enum connection_state {
 	CONNECTED,
 	SOFT_DISCONNECTING,
+	SOFT_DRAINING,
 	HARD_DISCONNECTING,
 	DISCONNECTED,
 	DEFUNCT,
@@ -224,11 +225,12 @@ connection_state_degrade(struct connection *conn, enum connection_state state)
 {
 	enum connection_state old;
 
-	old = CONNECTED;
-	if (atomic_compare_exchange_strong(&conn->state, &old, state))
-		return;
-	old = SOFT_DISCONNECTING;
-	atomic_compare_exchange_strong(&conn->state, &old, state);
+	/* States only advance. */
+	old = connection_state_load(conn);
+	while (old < state) {
+		if (atomic_compare_exchange_weak(&conn->state, &old, state))
+			break;
+	}
 }
 
 /*
@@ -513,9 +515,14 @@ restart:
 	}
 	/* Initiate a soft disconnect, unless we are already in worse state. */
 	connection_state_degrade(conn, SOFT_DISCONNECTING);
-	if (connection_state_load(conn) == SOFT_DISCONNECTING &&
-	    nbd_client_send_disconnect(conn->nbd) == FAILURE)
-		connection_state_degrade(conn, HARD_DISCONNECTING);
+	if (connection_state_load(conn) == SOFT_DISCONNECTING) {
+		if (nbd_client_send_disconnect(conn->nbd) == SUCCESS)
+			connection_state_degrade(conn, SOFT_DRAINING);
+		else
+			connection_state_degrade(conn, HARD_DISCONNECTING);
+	}
+	if (connection_state_load(conn) != SOFT_DRAINING)
+		nbd_client_shutdown(conn->nbd);
 	/* Wait for the receiver thread to drain the inflight queue. */
 	pthread_mutex_lock(&conn->inflight.lock);
 	while (connection_state_load(conn) != DISCONNECTED)
@@ -586,8 +593,9 @@ connection_receiving(struct connection *conn)
 {
 	switch (connection_state_load(conn)) {
 	case CONNECTED:
-		return (true);
 	case SOFT_DISCONNECTING:
+		return (true);
+	case SOFT_DRAINING:
 		return (!ggioq_empty(&conn->inflight));
 	default:
 		return (false);
