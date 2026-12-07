@@ -1405,8 +1405,11 @@ nbd_client_send_trim(struct nbd_client *client, uint64_t handle, off_t offset,
 int
 nbd_client_send_disconnect(struct nbd_client *client)
 {
-	return (nbd_client_send_request(client, NBD_CMD_DISCONNECT,
-	    (uint64_t)-1, 0, 0, 0, NULL));
+	if (nbd_client_send_request(client, NBD_CMD_DISCONNECT, (uint64_t)-1,
+	    0, 0, 0, NULL) == FAILURE)
+		return (FAILURE);
+	shutdown(client->sock, SHUT_WR);
+	return (SUCCESS);
 }
 
 static inline void
