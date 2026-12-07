@@ -27,8 +27,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
+#ifdef WITH_OPENSSL
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#endif
 
 #include "check.h"
 #include "nbd-client.h"
@@ -49,8 +51,10 @@ struct nbd_client {
 	uint32_t maximum_payload;
 	uint64_t size;
 	const char *host;
+#ifdef WITH_OPENSSL
 	SSL_CTX *ssl_ctx;
 	SSL *ssl;
+#endif
 	ssize_t (*send)(struct nbd_client *, const void *, size_t);
 	ssize_t (*recv)(struct nbd_client *, void *, size_t);
 	/*
@@ -80,22 +84,30 @@ nbd_client_alloc(void)
 #endif
 
 void
-nbd_client_init(struct nbd_client *client, SSL_CTX *ssl_ctx,
-    unsigned sndbuf, unsigned rcvbuf)
+nbd_client_init(struct nbd_client *client, unsigned sndbuf, unsigned rcvbuf)
 {
 	assert(sndbuf != 0);
 	assert(rcvbuf != 0);
 	client->sock = -1;
-	client->ssl_ctx = ssl_ctx;
 	client->sndbuf = sndbuf;
 	client->rcvbuf = rcvbuf;
 	client->reply_length_limit = NBD_REPLY_LENGTH_LIMIT;
 }
 
+#ifdef WITH_OPENSSL
+void
+nbd_client_tls_init(struct nbd_client *client, SSL_CTX *ssl_ctx)
+{
+	client->ssl_ctx = ssl_ctx;
+}
+#endif
+
 void
 nbd_client_free(struct nbd_client *client)
 {
+#ifdef WITH_OPENSSL
 	SSL_free(client->ssl);
+#endif
 	free(__DECONST(char *, client->host));
 	free(client);
 }
@@ -724,6 +736,7 @@ nbd_client_recv_option_reply(struct nbd_client *client,
 	return (SUCCESS);
 }
 
+#ifdef WITH_OPENSSL
 static int
 log_tls_error_cb(const char *str, size_t len, void *u)
 {
@@ -846,6 +859,7 @@ nbd_client_starttls(struct nbd_client *client)
 	client->recv = nbd_client_recv_tls;
 	return (SUCCESS);
 }
+#endif
 
 static inline void
 nbd_export_info_ntoh(struct nbd_export_info *info)
@@ -1186,11 +1200,13 @@ nbd_client_negotiate(struct nbd_client *client, const char *name)
 			    "exports", __func__);
 			return (FAILURE);
 		}
+#ifdef WITH_OPENSSL
 		if (client->ssl_ctx != NULL) {
 			syslog(LOG_ERR, "%s: server does not support TLS",
 			    __func__);
 			return (FAILURE);
 		}
+#endif
 		if (nbd_client_oldstyle_handshake(client) == FAILURE) {
 			syslog(LOG_ERR, "%s: handshake failed", __func__);
 			return (FAILURE);
@@ -1202,11 +1218,13 @@ nbd_client_negotiate(struct nbd_client *client, const char *name)
 			syslog(LOG_ERR, "%s: handshake failed", __func__);
 			return (FAILURE);
 		}
+#ifdef WITH_OPENSSL
 		if (client->ssl_ctx != NULL &&
 		    nbd_client_starttls(client) == FAILURE) {
 			syslog(LOG_ERR, "%s: STARTTLS failed", __func__);
 			return (FAILURE);
 		}
+#endif
 		if (nbd_client_negotiate_options_fixed_newstyle(client, name)
 		    == FAILURE) {
 			syslog(LOG_ERR, "%s: option negotiation failed",
@@ -1245,11 +1263,13 @@ nbd_client_list(struct nbd_client *client, nbd_client_list_cb cb, void *ctx)
 		syslog(LOG_ERR, "%s: handshake failed", __func__);
 		return (FAILURE);
 	}
+#ifdef WITH_OPENSSL
 	if (client->ssl_ctx != NULL &&
 	    nbd_client_starttls(client) == FAILURE) {
 		syslog(LOG_ERR, "%s: STARTTLS failed", __func__);
 		return (FAILURE);
 	}
+#endif
 	if (nbd_client_negotiate_list_fixed_newstyle(client, cb, ctx)
 	    == FAILURE) {
 		syslog(LOG_ERR, "%s: server listing failed", __func__);

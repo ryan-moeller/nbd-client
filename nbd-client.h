@@ -11,15 +11,19 @@
 
 #include <libcasper.h>
 
+#ifdef WITH_OPENSSL
 #include <openssl/ssl.h>
+#endif
 
 struct addrinfo;
 
 typedef struct nbd_client *nbd_client_t;
 
 nbd_client_t nbd_client_alloc(void);
-void nbd_client_init(nbd_client_t client, SSL_CTX *ssl_ctx,
-    unsigned sndbuf, unsigned rcvbuf);
+void nbd_client_init(nbd_client_t client, unsigned sndbuf, unsigned rcvbuf);
+#ifdef WITH_OPENSSL
+void nbd_client_tls_init(nbd_client_t client, SSL_CTX *ssl_ctx);
+#endif
 void nbd_client_free(nbd_client_t client);
 
 void nbd_client_close(nbd_client_t client);

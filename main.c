@@ -725,7 +725,8 @@ list_exports(SSL_CTX *ssl_ctx)
 	retval = EXIT_FAILURE;
 	nbd = nbd_client_alloc();
 	assert(nbd != NULL);
-	nbd_client_init(nbd, ssl_ctx, sndbuf, rcvbuf);
+	nbd_client_init(nbd, sndbuf, rcvbuf);
+	nbd_client_tls_init(nbd, ssl_ctx);
 	capnet = casper_enter_net();
 	if (capnet == NULL)
 		goto close;
@@ -922,7 +923,8 @@ main(int argc, char *argv[])
 		conn = &connections[i];
 		conn->nbd = nbd_client_alloc();
 		assert(conn->nbd != NULL);
-		nbd_client_init(conn->nbd, ssl_ctx, sndbuf, rcvbuf);
+		nbd_client_init(conn->nbd, sndbuf, rcvbuf);
+		nbd_client_tls_init(conn->nbd, ssl_ctx);
 		ggioq_init(&conn->inflight);
 		if (nconns > 1)
 			pthread_cond_init(&conn->flush_cond, NULL);
