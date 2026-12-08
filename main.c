@@ -209,11 +209,17 @@ struct connection {
 	pthread_cond_t reconnect_cond;
 };
 
+static inline enum connection_state
+connection_state_load(struct connection *conn)
+{
+	return (atomic_load(&conn->state));
+}
+
 /*
  * Degrade connection state if possible, locklessly.
  */
 static inline void
-connection_degrade(struct connection *conn, enum connection_state state)
+connection_state_degrade(struct connection *conn, enum connection_state state)
 {
 	enum connection_state old;
 
@@ -222,6 +228,19 @@ connection_degrade(struct connection *conn, enum connection_state state)
 		return;
 	old = SOFT_DISCONNECTING;
 	atomic_compare_exchange_strong(&conn->state, &old, state);
+}
+
+/*
+ * Synchronize a connection state change through a condition variable.
+ */
+static inline void
+connection_state_signal(struct connection *conn, enum connection_state state,
+    pthread_cond_t *cond)
+{
+	pthread_mutex_lock(&conn->inflight.lock);
+	atomic_store(&conn->state, state);
+	pthread_mutex_unlock(&conn->inflight.lock);
+	pthread_cond_signal(cond);
 }
 
 static inline const char *
@@ -341,7 +360,7 @@ connection_ggio_done(struct connection *conn, struct ggio *ggio, int error)
 static inline bool
 connection_sending(struct connection *conn)
 {
-	return (atomic_load(&conn->state) == CONNECTED &&
+	return (connection_state_load(conn) == CONNECTED &&
 	    !atomic_load(&disconnect));
 }
 
@@ -359,7 +378,8 @@ restart:
 		ggio = ggio_start();
 		if (ggio == NULL) {
 			if (!atomic_load(&disconnect))
-				connection_degrade(conn, HARD_DISCONNECTING);
+				connection_state_degrade(conn,
+				    HARD_DISCONNECTING);
 			break;
 		}
 		/* ???: is this really how this works? */
@@ -437,15 +457,15 @@ restart:
 		if (result != SUCCESS) {
 			ggioq_remove(&conn->inflight, ggio);
 			connection_ggio_done(conn, ggio, error);
-			connection_degrade(conn, HARD_DISCONNECTING);
+			connection_state_degrade(conn, HARD_DISCONNECTING);
 			break;
 		}
 	}
 	/* Initiate a soft disconnect, unless we are already in worse state. */
-	connection_degrade(conn, SOFT_DISCONNECTING);
-	if (atomic_load(&conn->state) == SOFT_DISCONNECTING &&
+	connection_state_degrade(conn, SOFT_DISCONNECTING);
+	if (connection_state_load(conn) == SOFT_DISCONNECTING &&
 	    nbd_client_send_disconnect(conn->nbd) == FAILURE)
-		connection_degrade(conn, HARD_DISCONNECTING);
+		connection_state_degrade(conn, HARD_DISCONNECTING);
 	/* Wait for the receiver thread to drain the inflight queue. */
 	pthread_mutex_lock(&conn->inflight.lock);
 	pthread_cond_wait(&conn->shutdown_cond, &conn->inflight.lock);
@@ -501,9 +521,8 @@ restart:
 			nbd_client_shutdown(conn->nbd);
 			break;
 		}
-		atomic_store(&conn->state, CONNECTED);
 		/* Let the receiver thread know we are reconnected. */
-		pthread_cond_signal(&conn->reconnect_cond);
+		connection_state_signal(conn, CONNECTED, &conn->reconnect_cond);
 		goto restart;
 	}
 	/* Resume the receiver thread if waiting so it can exit. */
@@ -514,7 +533,7 @@ restart:
 static inline bool
 connection_receiving(struct connection *conn)
 {
-	switch (atomic_load(&conn->state)) {
+	switch (connection_state_load(conn)) {
 	case CONNECTED:
 		return (true);
 	case SOFT_DISCONNECTING:
@@ -567,7 +586,7 @@ restart:
 		}
 		if (result != SUCCESS) {
 			/* TODO: does every error require disconnection? */
-			connection_degrade(conn, SOFT_DISCONNECTING);
+			connection_state_degrade(conn, SOFT_DISCONNECTING);
 			connection_ggio_done(conn, ggio,
 			    nbd_error_to_errno(result));
 			continue;
@@ -588,10 +607,10 @@ restart:
 		}
 		result = connection_ggio_done(conn, ggio, SUCCESS);
 		if (result != SUCCESS)
-			connection_degrade(conn, SOFT_DISCONNECTING);
+			connection_state_degrade(conn, SOFT_DISCONNECTING);
 	}
 	/* We are done with the socket. */
-	connection_degrade(conn, HARD_DISCONNECTING);
+	connection_state_degrade(conn, HARD_DISCONNECTING);
 	nbd_client_set_disconnect(conn->nbd, true);
 	nbd_client_shutdown(conn->nbd);
 	pthread_mutex_lock(&conn->inflight.lock);
@@ -599,15 +618,14 @@ restart:
 	while ((ggio = ggioq_takefirst(&conn->inflight)) != NULL)
 		connection_ggio_done(conn, ggio, EAGAIN);
 	pthread_mutex_unlock(&conn->inflight.lock);
-	atomic_store(&conn->state, DISCONNECTED);
 	/* Let the sender thread know we are disconnected. */
-	pthread_cond_signal(&conn->shutdown_cond);
+	connection_state_signal(conn, DISCONNECTED, &conn->shutdown_cond);
 	if (!atomic_load(&disconnect)) {
 		/* Wait for the sender thread to reconnect. */
 		pthread_mutex_lock(&conn->inflight.lock);
 		pthread_cond_wait(&conn->reconnect_cond, &conn->inflight.lock);
 		pthread_mutex_unlock(&conn->inflight.lock);
-		if (atomic_load(&conn->state) != DISCONNECTED)
+		if (connection_state_load(conn) != DISCONNECTED)
 			goto restart;
 	}
 	return (NULL);
@@ -1089,7 +1107,7 @@ main(int argc, char *argv[])
 
 		conn = &connections[i];
 		if (result != SUCCESS) {
-			connection_degrade(conn, SOFT_DISCONNECTING);
+			connection_state_degrade(conn, SOFT_DISCONNECTING);
 			pthread_cond_signal(&conn->inflight.cond);
 		}
 		pthread_join(conn->sender, NULL);
@@ -1119,7 +1137,7 @@ destroy:
 disconnect:
 	for (int i = 0; i < nconns; i++) {
 		conn = &connections[i];
-		if (conn->state == DISCONNECTED)
+		if (connection_state_load(conn) == DISCONNECTED)
 			continue;
 		if (nbd_client_send_disconnect(conn->nbd) == FAILURE)
 			retval = FAILURE;
